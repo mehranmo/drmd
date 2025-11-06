@@ -5,7 +5,9 @@ import re, math, uuid, base64, functools, traceback, io
 from datetime import date
 from xml.dom import minidom
 import xml.etree.ElementTree as ET
-import pint
+import random
+import re
+
 
 import pandas as pd
 import streamlit as st
@@ -39,7 +41,7 @@ st.set_page_config(layout="wide")
 DEFAULT_XSD_PATH = _os.environ.get("DRMD_XSD_PATH", "./drmd.xsd")
 DEFAULT_XSL_PATH = _os.environ.get("DRMD_XSL_PATH", "./drmd.xsl")
 DS_NS = "http://www.w3.org/2000/09/xmldsig#"
-ALLOWED_TITLES = ["ReferenceMaterialCertificate", "ProductInformationSheet"]  # default first
+ALLOWED_TITLES = ["referenceMaterialCertificate", "productInformationSheet"]  # default first
 INIT_ID = {"scheme": "", "value": "", "link": ""}
 DEFAULT_PRODUCER = {
     "producerName": "",
@@ -179,6 +181,15 @@ st.markdown(
 def clean_text(txt: str) -> str:
     return re.sub(r"\s+", " ", txt or "").strip()
 
+def sanitize_xml_string(text: str) -> str:
+    """Removes illegal XML characters from a string."""
+    if not isinstance(text, str):
+        text = str(text)
+    # XML 1.0 spec defines the valid character range.
+    # This regex removes any character outside that range, except for common whitespace.
+    illegal_xml_chars_re = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]')
+    return illegal_xml_chars_re.sub('', text)
+
 def xs_duration_hint() -> str:
     return "Enter a valid xs:duration – e.g. P1Y6M means 1 year 6 months"
 
@@ -244,15 +255,14 @@ def create_empty_result():
         "result_name": "",
         "description": "",
         "quantities": pd.DataFrame(columns=[
-            "#", "Name", "Label", "Identifier Scheme", "Identifier Value", "Identifier Link",
-            "Value", "Quantity Kind", "Unit", "D-SI Unit",
+            "Name", "Label", "Identifier Scheme", "Identifier Value", "Identifier Link",
+            "Value", "Quantity Kind", "Unit",
             "Uncertainty", "Coverage Factor", "Coverage Probability", "Distribution"
         ]),
         "identifiers": [],
     }
 
-# UnitRegistry instance
-ureg = pint.UnitRegistry()
+
 
 
 def convert_to_dsi(value_str: str, unit_str: str) -> str:
@@ -722,7 +732,14 @@ SESSION_DEFAULTS = {
     "validity_type": "Until Revoked", "raw_validity_period": "",
     "date_of_issue": date.today(), "specific_time": date.today(),
     "template_loaded": False,
+    "comar_xml_data": "",
+    "show_comar_instructions": False,
+    "generated_xml": "",
+    "generated_html": "",
+    "xml_is_valid": False,
+    "validation_message": "",
 }
+
 for k, v in SESSION_DEFAULTS.items():
     if k not in st.session_state:
         st.session_state[k] = v
@@ -778,28 +795,39 @@ with tabs[0]:
         if "persistent_id_value" not in st.session_state:
             st.session_state.persistent_id_value = ""
 
-        # Define the callback function to generate UUID
-        def generate_uuid():
-            st.session_state.persistent_id_value = str(uuid.uuid4())
+        # Define the callback function to generate 16-digit code  
+        def generate_16_digit_code():
+            # Generate 4 groups of 4 digits separated by hyphens
+            group1 = ''.join([str(random.randint(0, 9)) for _ in range(4)])
+            group2 = ''.join([str(random.randint(0, 9)) for _ in range(4)])
+            group3 = ''.join([str(random.randint(0, 9)) for _ in range(4)])
+            group4 = ''.join([str(random.randint(0, 9)) for _ in range(4)])
+    
+            persistent_id = f"{group1}-{group2}-{group3}-{group4}"
+            st.session_state.persistent_id_value = persistent_id
+            # Also update the persistent_id key to sync with the text input
+            st.session_state.persistent_id = persistent_id
 
-        with col2:
-            # Use the value parameter to set the text input's value from session state
-            st.text_input(
+        with col2:  
+            # Use the text input with the persistent_id key
+            persistent_id_input = st.text_input(
                 "Persistent Document Identifier",
                 value=st.session_state.persistent_id_value,
                 key="persistent_id",
                 help="A globally unique, permanent identifier (e.g. UUID).",
             )
-            # Update the session state when the text input changes
-            if "persistent_id" in st.session_state:
+            # Keep both session state variables in sync
+            if st.session_state.persistent_id != st.session_state.persistent_id_value:
                 st.session_state.persistent_id_value = st.session_state.persistent_id
 
         with col3:
             # Add some vertical spacing
             st.write("")
             # Create the button with the callback
-            if st.button("Generate", key="pid_gen", on_click=generate_uuid):
-                pass
+            if st.button("Generate", key="pid_gen", on_click=generate_16_digit_code):
+                # Force a rerun to update the display
+                st.rerun()
+
 
         st.markdown("#### Document Identifiers")
         for didx, did in enumerate(st.session_state.documentIdentifiers):
@@ -847,7 +875,7 @@ with tabs[0]:
                     # Display a placeholder if no duration is entered
                     st.info("`P`")
 
-                st.date_input("Dispatch Date", key="date_of_issue")
+                st.date_input("Dispatch Date", key="date_of_issue", max_value=date.max)
         elif v_type == "Specific Time":
             with cols[1]:
                 st.date_input("Date", key="specific_time")
@@ -967,7 +995,7 @@ with tabs[1]:
                 mat["itemQuantities"] = st.text_input("Item Quantities", mat["itemQuantities"], key=f"mat_iq_{mat['uuid']}")
             with c2:
                 mat["description"] = st.text_area("Description", mat["description"], key=f"mat_desc_{mat['uuid']}")
-                mat["minimumSampleSize"] = st.text_input("Minimum Sample Size", mat["minimumSampleSize"], key=f"mat_min_{mat['uuid']}")
+                mat["minimumSampleSize"] = st.text_input("Minimum Sample Size", mat["minimumSampleSize"], key=f"mat_min_{mat['uuid']}",help="Enter value with unit (e.g., '4.9 g'")
                 mat["isCertified"] = st.checkbox("Certified", mat["isCertified"], key=f"mat_cert_{mat['uuid']}")
 
             st.markdown("#### Material Identifiers")
@@ -993,12 +1021,7 @@ with tabs[1]:
             "materialIdentifiers": [INIT_ID.copy()],
         }); st.rerun()
 
-# -----------------------------------------------------------------------------
-# --- TAB 2 – Properties starts below (placeholder) ---
-# -----------------------------------------------------------------------------
-
-# --- Tab 2: Materials Properties (Editable Material Properties Tables) ---
-# --- Tab 2: Materials Properties (modified) ---
+# --- Tab 2: Materials Properties  ---
 with tabs[2]:
     # Loop over the two fixed materialProperties sets.
     for mp in st.session_state.materialProperties:
@@ -1021,70 +1044,52 @@ with tabs[2]:
             # For each measurement result table
             for res_idx, result in enumerate(mp.get("results", [])):
                 st.markdown(f"##### Table {res_idx + 1}")
-                c1, c2 = st.columns([4, 1])
-                with c1:
-                    result["result_name"] = st.text_input("Table Name", value=result.get("result_name", ""),
-                                                          key=f"res_name_{mp_uuid}_{res_idx}")
-                with c2:
+                
+                # Remove table button outside of form
+                col_name, col_remove = st.columns([4, 1])
+                with col_remove:
                     if st.button("Remove Table", key=f"remove_res_{mp_uuid}_{res_idx}"):
                         mp["results"].pop(res_idx)
                         st.rerun()
 
-                result["description"] = st.text_area("Table Description", value=result.get("description", ""),
-                                                     key=f"res_desc_{mp_uuid}_{res_idx}")
+                # Use form for smooth operation
+                with st.form(key=f"res_form_{mp_uuid}_{res_idx}"):
+                    result["result_name"] = st.text_input("Name", value=result.get("result_name", ""), key=f"res_name_{mp_uuid}_{res_idx}")
+                    result["description"] = st.text_area("Description", value=result.get("description", ""), key=f"res_desc_{mp_uuid}_{res_idx}")
+                    
+                    # Initialize identifiers if not present
+                    if "identifiers" not in result:
+                        result["identifiers"] = [ [] for _ in range(len(result.get("quantities", pd.DataFrame()))) ]
+                    
+                    # Smooth data editor without D-SI units
+                    result["quantities"] = st.data_editor(
+                        result.get("quantities", pd.DataFrame(columns=[
+                            "Name", "Label", "Identifier Scheme", "Identifier Value", "Identifier Link",
+                            "Value", "Quantity Kind", "Unit",
+                            "Uncertainty", "Coverage Factor", "Coverage Probability", "Distribution"
+                        ])),
+                        num_rows="dynamic",
+                        disabled=["Identifier Scheme", "Identifier Value", "Identifier Link"],
+                        key=f"quantities_{mp_uuid}_{res_idx}"
+                    )
+                    
+                    # Form submit button
+                    submitted = st.form_submit_button("Update Table")
+                    if submitted:
+                        # Update identifiers list length to match quantities
+                        quantities_len = len(result["quantities"])
+                        while len(result["identifiers"]) < quantities_len:
+                            result["identifiers"].append([])
+                        while len(result["identifiers"]) > quantities_len:
+                            result["identifiers"].pop()
 
-                # --- START OF CRITICAL CHANGE BLOCK ---
-                # Ensure original_df has "#" column populated before passing to data_editor
-                current_df = result["quantities"].copy()
-                if not current_df.empty:
-                    current_df["#"] = range(1, len(current_df) + 1)
-                else:
-                    # If empty, ensure "#" column exists for display
-                    current_df["#"] = pd.Series(dtype='int')
-
-                # Keep a copy for comparison AFTER potentially adding row numbers for display
-                original_df_for_comparison = current_df.copy()
-
-                # Display the data editor and get the edited dataframe back
-                edited_df = st.data_editor(
-                    current_df,  # Pass the potentially re-numbered df for display
-                    num_rows="dynamic",
-                    hide_index=True,  # This hides the extra index column
-                    disabled=["#", "D-SI Unit", "Identifier Scheme", "Identifier Value", "Identifier Link"],
-                    key=f"quantities_{mp_uuid}_{res_idx}"
-                )
-
-                # Check if the user has actually made an edit (row count or values changed)
-                # Compare edited_df to original_df_for_comparison which already has numbering for existing rows
-                if len(edited_df) != len(original_df_for_comparison) or not edited_df.equals(
-                        original_df_for_comparison):
-                    # Only re-calculate D-SI and re-assign quantities, numbering is handled above
-                    dsi_values = [
-                        convert_to_dsi(row.get("Value"), row.get("Unit"))
-                        for index, row in edited_df.iterrows()
-                    ]
-                    edited_df["D-SI Unit"] = dsi_values
-
-                    # Re-apply row numbering for the new state of edited_df
-                    # This ensures new rows added by "dynamic" are numbered correctly in the *next* rerun
-                    if not edited_df.empty:
-                        edited_df["#"] = range(1, len(edited_df) + 1)
-                    else:
-                        edited_df["#"] = pd.Series(dtype='int')
-
-                    result["quantities"] = edited_df
-                    st.rerun()
-                # --- END OF CRITICAL CHANGE BLOCK ---
-
-                qlen = len(edited_df)  # Use edited_df as it's the current state after potential updates
+                # Identifiers editing section (outside form for immediate feedback)
+                qlen = len(result.get("quantities", pd.DataFrame()))
                 if qlen > 0:
                     st.markdown("###### Edit Identifiers for a Row")
                     sel = st.number_input("Select Row #", min_value=1, max_value=qlen, step=1,
                                           key=f"row_sel_{mp_uuid}_{res_idx}")
                     row_index = sel - 1  # Adjust for 0-based index
-
-                    if "identifiers" not in result:
-                        result["identifiers"] = [[] for _ in range(qlen)]
 
                     # Ensure identifiers list has enough empty lists for new rows
                     while len(result["identifiers"]) < qlen:
@@ -1109,15 +1114,14 @@ with tabs[2]:
 
                     # Update the main identifiers list and the flattened columns in the dataframe
                     result["identifiers"][row_index] = current_ids
-                    # Ensure loc doesn't error on empty current_ids
-                    if not edited_df.empty:  # Only update if there are rows
+                    # Update flattened columns in dataframe
+                    if not result["quantities"].empty and len(result["quantities"]) > row_index:
                         if current_ids:
-                            edited_df.loc[row_index, "Identifier Scheme"] = current_ids[0].get("scheme", "")
-                            edited_df.loc[row_index, "Identifier Value"] = current_ids[0].get("value", "")
-                            edited_df.loc[row_index, "Identifier Link"] = current_ids[0].get("link", "")
+                            result["quantities"].loc[row_index, "Identifier Scheme"] = current_ids[0].get("scheme", "")
+                            result["quantities"].loc[row_index, "Identifier Value"] = current_ids[0].get("value", "")
+                            result["quantities"].loc[row_index, "Identifier Link"] = current_ids[0].get("link", "")
                         else:
-                            edited_df.loc[row_index, ["Identifier Scheme", "Identifier Value", "Identifier Link"]] = ""
-                    result["quantities"] = edited_df
+                            result["quantities"].loc[row_index, ["Identifier Scheme", "Identifier Value", "Identifier Link"]] = ""
 
                 st.markdown("---")
                 st.markdown("**Default Uncertainty Values:**")
@@ -1134,11 +1138,10 @@ with tabs[2]:
                                                       key=f"local_dist_{mp_uuid}_{res_idx}")
 
                 if st.button("Apply Defaults to All Rows", key=f"apply_defaults_{mp_uuid}_{res_idx}"):
-                    if not edited_df.empty:
-                        edited_df["Coverage Factor"] = local_coverage_factor
-                        edited_df["Coverage Probability"] = local_coverage_probability
-                        edited_df["Distribution"] = local_distribution
-                        result["quantities"] = edited_df
+                    if not result["quantities"].empty:
+                        result["quantities"]["Coverage Factor"] = local_coverage_factor
+                        result["quantities"]["Coverage Probability"] = local_coverage_probability
+                        result["quantities"]["Distribution"] = local_distribution
                     st.rerun()
 
                 st.markdown("---")
@@ -1146,6 +1149,7 @@ with tabs[2]:
             if st.button("Add Table", key=f"add_result_{mp_uuid}"):
                 mp.setdefault("results", []).append(create_empty_result())
                 st.rerun()
+
 
     # with col_right:
     #     # Commented out quantity selection and QUDT selection
@@ -1278,15 +1282,20 @@ def export_materialProperties(ns_drmd, ns_dcc, ns_si):
             mp_elem.set("id", mp.get("id").strip())
         # Required: name
         name_elem = ET.SubElement(mp_elem, f"{{{ns_drmd}}}name")
-        ET.SubElement(name_elem, f"{{{ns_dcc}}}content", attrib={"lang": "en"}).text = mp.get("name", "")
+        ET.SubElement(name_elem, f"{{{ns_dcc}}}content", attrib={"lang": "en"}).text = sanitize_xml_string(mp.get("name", ""))
         # Optional: description
         if mp.get("description", "").strip():
             desc_elem = ET.SubElement(mp_elem, f"{{{ns_drmd}}}description")
-            ET.SubElement(desc_elem, f"{{{ns_dcc}}}content", attrib={"lang": "en"}).text = mp.get("description", "")
+            ET.SubElement(desc_elem, f"{{{ns_dcc}}}content", attrib={"lang": "en"}).text = sanitize_xml_string(mp.get("description", ""))
         # Optional: procedures
         if mp.get("procedures", "").strip():
+            # Create the main <drmd:procedures> container
             proc_elem = ET.SubElement(mp_elem, f"{{{ns_drmd}}}procedures")
-            ET.SubElement(proc_elem, f"{{{ns_dcc}}}content", attrib={"lang": "en"}).text = mp.get("procedures", "")
+            used_method_elem = ET.SubElement(proc_elem, f"{{{ns_dcc}}}usedMethod")
+            name_elem = ET.SubElement(used_method_elem, f"{{{ns_dcc}}}name")
+            ET.SubElement(name_elem, f"{{{ns_dcc}}}content", attrib={"lang": "en"}).text = "Procedure"
+            desc_elem = ET.SubElement(used_method_elem, f"{{{ns_dcc}}}description")
+            ET.SubElement(desc_elem, f"{{{ns_dcc}}}content", attrib={"lang": "en"}).text = sanitize_xml_string(mp.get("procedures", ""))
         # Required: results
         results_elem = ET.SubElement(mp_elem, f"{{{ns_drmd}}}results")
         for res in mp.get("results", []):
@@ -1294,11 +1303,11 @@ def export_materialProperties(ns_drmd, ns_dcc, ns_si):
             res_elem = ET.SubElement(results_elem, f"{{{ns_drmd}}}result")
             # drmd:name (type dcc:textType)
             res_name_elem = ET.SubElement(res_elem, f"{{{ns_drmd}}}name")
-            ET.SubElement(res_name_elem, f"{{{ns_dcc}}}content", attrib={"lang": "en"}).text = res.get("result_name", "")
+            ET.SubElement(res_name_elem, f"{{{ns_dcc}}}content", attrib={"lang": "en"}).text = sanitize_xml_string(res.get("result_name", ""))
             # drmd:description (type dcc:richContentType)
             if res.get("description", "").strip():
                 res_desc_elem = ET.SubElement(res_elem, f"{{{ns_drmd}}}description")
-                ET.SubElement(res_desc_elem, f"{{{ns_dcc}}}content", attrib={"lang": "en"}).text = res.get("description", "")
+                ET.SubElement(res_desc_elem, f"{{{ns_dcc}}}content", attrib={"lang": "en"}).text = sanitize_xml_string(res.get("description", ""))
             # drmd:data with drmd:list
             data_elem = ET.SubElement(res_elem, f"{{{ns_drmd}}}data")
             list_elem = ET.SubElement(data_elem, f"{{{ns_drmd}}}list")
@@ -1307,27 +1316,16 @@ def export_materialProperties(ns_drmd, ns_dcc, ns_si):
                 quantity_elem = ET.SubElement(list_elem, f"{{{ns_drmd}}}quantity")
                 # dcc:name inside the quantity (per dcc text type)
                 qname_elem = ET.SubElement(quantity_elem, f"{{{ns_dcc}}}name")
-                ET.SubElement(qname_elem, f"{{{ns_dcc}}}content", attrib={"lang": "en"}).text = str(row.get("Name", ""))
+                ET.SubElement(qname_elem, f"{{{ns_dcc}}}content", attrib={"lang": "en"}).text = sanitize_xml_string(str(row.get("Name", "")))
 
-                # Numerical value with SI block
-                # Default to original values as a fallback
+                # Use original values directly (no D-SI conversion)
                 si_value = str(row.get("Value", ""))
                 si_unit = str(row.get("Unit", ""))
 
-                # Get the converted D-SI string from the dataframe
-                dsi_string = row.get("D-SI Unit", "")
-
-                # If the D-SI string is valid, parse it for the value and unit
-                if dsi_string and "ERROR" not in dsi_string:
-                    parts = dsi_string.split(" ", 1)
-                    if len(parts) == 2:
-                        si_value = parts[0]
-                        si_unit = parts[1]
-
-                # Numerical value with SI block, using the D-SI values
+                # Numerical value with SI block, using original values
                 real_elem = ET.SubElement(quantity_elem, f"{{{ns_si}}}real")
-                ET.SubElement(real_elem, f"{{{ns_si}}}value").text = si_value
-                ET.SubElement(real_elem, f"{{{ns_si}}}unit").text = si_unit
+                ET.SubElement(real_elem, f"{{{ns_si}}}value").text = sanitize_xml_string(si_value)
+                ET.SubElement(real_elem, f"{{{ns_si}}}unit").text = sanitize_xml_string(si_unit)
 
                 # Check uncertainty values.
                 expandedMU_vals = {}
@@ -1344,10 +1342,11 @@ def export_materialProperties(ns_drmd, ns_dcc, ns_si):
                     mu_elem = ET.SubElement(real_elem, f"{{{ns_si}}}measurementUncertaintyUnivariate")
                     expMU_elem = ET.SubElement(mu_elem, f"{{{ns_si}}}expandedMU")
                     for tag, value in expandedMU_vals.items():
-                        ET.SubElement(expMU_elem, f"{{{ns_si}}}{tag}").text = str(value)
+                        ET.SubElement(expMU_elem, f"{{{ns_si}}}{tag}").text = sanitize_xml_string(str(value))
                 if res.get("identifiers") and q_idx < len(res["identifiers"]):
                     export_identifier_list(quantity_elem, "propertyIdentifiers", res["identifiers"][q_idx], ns_drmd)
     return mp_list_elem
+
 
 
 with tabs[3]:
@@ -1545,7 +1544,7 @@ with tabs[6]:
 
     # Only show this placeholder initially
     with col2:
-        if not generate_button:
+        if not generate_button and not st.session_state.get('generated_xml'):
             st.write("Click the button to generate XML from your entered data.")
 
     if generate_button:
@@ -1566,8 +1565,8 @@ with tabs[6]:
         admin_data = ET.SubElement(root, f"{{{ns_drmd}}}administrativeData")
         # coreData: title, uniqueIdentifier, documentIdentifiers, validity.
         core_data = ET.SubElement(admin_data, f"{{{ns_drmd}}}coreData")
-        ET.SubElement(core_data, f"{{{ns_drmd}}}titleOfTheDocument").text = st.session_state.title_option
-        ET.SubElement(core_data, f"{{{ns_drmd}}}uniqueIdentifier").text = st.session_state.persistent_id_value
+        ET.SubElement(core_data, f"{{{ns_drmd}}}titleOfTheDocument").text = sanitize_xml_string(st.session_state.title_option)
+        ET.SubElement(core_data, f"{{{ns_drmd}}}uniqueIdentifier").text = sanitize_xml_string(st.session_state.persistent_id_value)
         if st.session_state.documentIdentifiers:
             export_identifier_list(core_data, "documentIdentifiers", st.session_state.documentIdentifiers, ns_drmd)
         # Validity (simplified example)
@@ -1592,20 +1591,38 @@ with tabs[6]:
             for material in st.session_state.materials:
                 mat_elem = ET.SubElement(materials_elem, f"{{{ns_drmd}}}material")
                 name_elem = ET.SubElement(mat_elem, f"{{{ns_drmd}}}name")
-                ET.SubElement(name_elem, f"{{{ns_dcc}}}content", attrib={"lang": "en"}).text = material.get("name", "")
+                ET.SubElement(name_elem, f"{{{ns_dcc}}}content", attrib={"lang": "en"}).text = sanitize_xml_string(material.get("name", ""))
                 if (material.get("description", "") or "").strip():
                     desc_elem = ET.SubElement(mat_elem, f"{{{ns_drmd}}}description")
                     ET.SubElement(desc_elem, f"{{{ns_dcc}}}content", attrib={"lang": "en"}).text = material.get("description", "")
-                # minimumSampleSize (required) – using a default value "0" if empty.
+                # minimumSampleSize (required) – parse value and unit properly
                 min_sample_elem = ET.SubElement(mat_elem, f"{{{ns_drmd}}}minimumSampleSize")
                 iq_elem = ET.SubElement(min_sample_elem, f"{{{ns_dcc}}}itemQuantity")
                 realList_elem = ET.SubElement(iq_elem, f"{{{ns_si}}}realListXMLList")
+
+                # Parse the minimum sample size to separate value and unit
+                sample_size_str = material.get("minimumSampleSize", "").strip()
+                if sample_size_str:
+                    # Match patterns like "4.9 g", "3 kg", "7 mol", "100" (number only)
+                    match = re.match(r'^(\d+(?:\.\d+)?)\s*(.*)$', sample_size_str)
+                    if match:
+                        value_part = match.group(1)
+                        unit_part = match.group(2).strip()
+                    else:
+                    # Fallback: if no match, treat whole string as value
+                        value_part = sample_size_str
+                        unit_part = ""
+                else:
+                    value_part = "0"
+                    unit_part = ""
+
                 val_elem = ET.Element(f"{{{ns_si}}}valueXMLList")
-                val_elem.text = (material.get("minimumSampleSize", "").strip() or "0")
+                val_elem.text = value_part
                 unit_elem = ET.Element(f"{{{ns_si}}}unitXMLList")
-                unit_elem.text = ""
+                unit_elem.text = unit_part
                 realList_elem.append(val_elem)
                 realList_elem.append(unit_elem)
+
                 # Optional: itemQuantities
                 if (material.get("itemQuantities", "") or "").strip():
                     itemQuant_elem = ET.SubElement(mat_elem, f"{{{ns_drmd}}}itemQuantities")
@@ -1630,7 +1647,7 @@ with tabs[6]:
                 contact_name_elem = ET.SubElement(contact_elem, f"{{{ns_dcc}}}name")
                 ET.SubElement(contact_name_elem, f"{{{ns_dcc}}}content", attrib={"lang": "en"}).text = prod.get("contactName", prod.get("producerName", "Contact Name"))
                 if (prod.get("producerEmail", "") or "").strip():
-                    ET.SubElement(contact_elem, f"{{{ns_dcc}}}eMail").text = prod.get("producerEmail", "")
+                    ET.SubElement(contact_elem, f"{{{ns_dcc}}}eMail").text = sanitize_xml_string(prod.get("producerEmail", ""))
                 if (prod.get("producerPhone", "") or "").strip():
                     ET.SubElement(contact_elem, f"{{{ns_dcc}}}phone").text = prod.get("producerPhone", "")
                 if (prod.get("producerFax", "") or "").strip():
@@ -1683,8 +1700,8 @@ with tabs[6]:
         # Prepare statements section (append later to maintain schema order)
         statements_elem = export_statements(ns_drmd, ns_dcc)
 
-    # --- Material Properties ---
-         # Next: materialPropertiesList.
+        # --- Material Properties ---
+        # Next: materialPropertiesList.
         mp_list_elem = export_materialProperties(ns_drmd, ns_dcc, ns_si)
         root.append(mp_list_elem)
         # Now append statements after materialPropertiesList to respect sequence order
@@ -1699,7 +1716,6 @@ with tabs[6]:
         doc_elem = export_document(ns_drmd, ns_dcc)
         if doc_elem is not None:
             root.append(doc_elem)
-
 
         if st.session_state.get("digital_signature_cert"):
             ds_elem = ET.SubElement(root, f"{{{DS_NS}}}Signature")
@@ -1742,17 +1758,54 @@ with tabs[6]:
             st.error(f"XSL Transformation Error: {e}")
             html_output = ""
 
+        # Store the generated data in session state
+        st.session_state.generated_xml = pretty_xml
+        st.session_state.generated_html = html_output
+        st.session_state.xml_is_valid = is_valid
+        st.session_state.validation_message = validation_message
+
+    # Show download buttons and COMAR functionality if XML has been generated
+    if st.session_state.get('generated_xml'):
+        pretty_xml = st.session_state.generated_xml
+        html_output = st.session_state.generated_html
+        is_valid = st.session_state.xml_is_valid
+        validation_message = st.session_state.validation_message
+        
         # Download buttons row
-        col1, col2, col3 = st.columns([1, 1, 2])
+        col1, col2, col3 = st.columns([1, 1, 1])
         with col1:
             st.download_button("Download HTML", data=html_output, file_name="certificate.html", mime="text/html", use_container_width=True)
         with col2:
             st.download_button("Download XML", data=pretty_xml, file_name="material_properties.xml", mime="application/xml", use_container_width=True)
         with col3:
-            if is_valid:
-                st.success("XML is valid against the schema!")
-            else:
-                st.error("XML is NOT valid against the schema!")
+            st.link_button(
+                "Upload to COMAR",
+                "https://www.comar.bam.de/apex/r/eptiscomar/f_103106107107200990333500400/my-crms",
+                disabled=not is_valid,
+                use_container_width=True,
+                help="Open COMAR database to upload XML"
+            )
+        
+        # Validation status
+        if is_valid:
+            st.success("XML is valid against the schema!")
+        else:
+            st.error("XML is NOT valid against the schema!")
+        
+        # COMAR Upload Instructions (always visible)
+        st.markdown("---")
+        st.markdown("### 📤 COMAR Database Upload Procedure")
+        st.markdown("""
+        **Follow these steps to upload your XML to the COMAR database:**
+        
+        1. **Download XML**: Click the "Download XML" button above to save the XML file to your computer
+        2. **Open COMAR Database**: Click the "Upload to COMAR" button to open the COMAR database in a new tab
+        3. **Navigate to Upload**: In COMAR, go to the "My CRMs" section
+        4. **Drag & Drop**: Use the drag and drop XML feature to upload your downloaded XML file
+        5. **Verify**: Check that your reference material data appears correctly in COMAR
+        
+        ⚠️ **Note**: Make sure your XML file is valid (green checkmark above) before uploading.
+        """)
 
         # HTML preview (expanded by default)
         with st.expander("HTML Preview", expanded=True):
@@ -1766,7 +1819,8 @@ with tabs[6]:
             if not is_valid and validation_message:
                 st.error("Validation Errors:")
                 st.code(validation_message)
-# (after your existing tabs, add “Help”)
+
+
 
 
 with tabs[-2]:
