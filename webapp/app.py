@@ -4,6 +4,12 @@ from pathlib import Path
 # Reuse the original webapp code but adapt schema/XSL paths to the unified repo layout.
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+
+# Ensure repository root is importable as a package root (needed for `webapp.*` imports).
+REPO_ROOT = BASE_DIR
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
 XSD_PATH = BASE_DIR / "v0.3.0" / "xsd" / "drmd.xsd"
 XSL_PATH = BASE_DIR / "v0.3.0" / "xsl" / "drmd.xsl"
 QUDT_PATH = BASE_DIR / "imports" / "qudt.ttl"
@@ -27,7 +33,7 @@ _SRC_FILE = BASE_DIR / "webapp" / "app_impl.py"
 os.environ.setdefault("QUDT_TTL_PATH", str(QUDT_PATH))
 os.environ.setdefault("DRMD_XSD_PATH", DEFAULT_XSD_PATH)
 os.environ.setdefault("DRMD_XSL_PATH", DEFAULT_XSL_PATH)
-spec = util.spec_from_file_location("webapp_impl", _SRC_FILE)
+spec = util.spec_from_file_location("webapp.app_impl", _SRC_FILE)
 webapp_impl = util.module_from_spec(spec)
 sys.modules[spec.name] = webapp_impl
 spec.loader.exec_module(webapp_impl)  # type: ignore
@@ -92,4 +98,3 @@ try:
     _status("QUDT (TTL)", _Path(_qudt).exists(), _qudt)
 except Exception:
     pass
-

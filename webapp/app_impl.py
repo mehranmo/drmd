@@ -1,32 +1,103 @@
 # app.py (partial) – Admin rev 3 (XML‑load + tweaks) up to Properties tab
 # -----------------------------------------------------------------------------
 # Imports (include every lib used elsewhere so later tabs keep working)
-import re, math, uuid, base64, functools, traceback, io
-from datetime import date
+import base64
+import copy
+import functools
+import hashlib
+import io
+import math
+import re
+import traceback
+import uuid
+from datetime import date, datetime, timedelta
 from xml.dom import minidom
 import xml.etree.ElementTree as ET
 import pint
 
 import pandas as pd
 import streamlit as st
-# Optional dependency: xmlschema (used for deep validation & diagnostics). Gracefully degrade if absent.
+from pathlib import Path as _Path
+from rdflib import Graph, Namespace
+from typing import Any, Dict
+import os as _os
+
+from webapp.tabs import TAB_LABELS, TAB_RENDERERS, comments_documents
+
+try:
+    from signxml import XMLSigner, XMLVerifier, methods
+except ImportError:  # pragma: no cover
+    XMLSigner = XMLVerifier = None  # type: ignore
+    methods = None  # type: ignore
+
+try:
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec, rsa
+    from cryptography.hazmat.primitives.serialization import BestAvailableEncryption, NoEncryption
+    from cryptography.x509.oid import NameOID
+except ImportError:  # pragma: no cover
+    x509 = hashes = serialization = ec = rsa = BestAvailableEncryption = NoEncryption = NameOID = None  # type: ignore
+
 try:
     import xmlschema  # type: ignore
-except ImportError:  # pragma: no cover - allows lightweight tests without xmlschema installed
+except ImportError:  # pragma: no cover
     xmlschema = None  # sentinel
-from rdflib import Graph, Namespace
-from pathlib import Path as _Path
-import os as _os
 
 # pretty‑print / XSLT (used in Export tab later)
 try:
     from lxml import etree
 except ImportError:
+    etree = None
     st.error("lxml is required. Please install it via pip install lxml.")
 
 # -----------------------------------------------------------------------------
 # Page config & global CSS tweaks (consistent typography)
 st.set_page_config(layout="wide")
+
+READ_ONLY_WIDGETS = (
+    "text_input",
+    "text_area",
+    "number_input",
+    "selectbox",
+    "multiselect",
+    "radio",
+    "slider",
+    "date_input",
+    "time_input",
+    "checkbox",
+)
+_WRAPPED_WIDGETS = set()
+
+
+def is_read_only_mode() -> bool:
+    return st.session_state.get("app_mode", "editor") == "read-only"
+
+
+def _allow_widget_in_read_only(kwargs: Dict[str, Any]) -> bool:
+    return bool(kwargs.pop("_allow_in_read_only", False))
+
+
+def _wrap_widget_for_read_only(name: str) -> None:
+    if name in _WRAPPED_WIDGETS:
+        return
+    if not hasattr(st, name):
+        return
+    original = getattr(st, name)
+
+    @functools.wraps(original)
+    def wrapper(*args, **kwargs):
+        allow_override = _allow_widget_in_read_only(kwargs)
+        if is_read_only_mode() and not allow_override:
+            kwargs.setdefault("disabled", True)
+        return original(*args, **kwargs)
+
+    setattr(st, name, wrapper)  # type: ignore[attr-defined]
+    _WRAPPED_WIDGETS.add(name)
+
+
+for _widget in READ_ONLY_WIDGETS:
+    _wrap_widget_for_read_only(_widget)
 
 
 
@@ -70,6 +141,30 @@ OFFICIAL_STMPL = {
         "referenceToCertificationReport",
     ]
 }
+
+
+def new_identifier() -> dict:
+    return INIT_ID.copy()
+
+
+def new_producer() -> dict:
+    return copy.deepcopy(DEFAULT_PRODUCER)
+
+
+def new_responsible_person() -> dict:
+    return copy.deepcopy(DEFAULT_PERSON)
+
+
+# -----------------------------------------------------------------------------
+# Path helpers
+def update_paths(new_xsd: str, new_xsl: str) -> None:
+    global DEFAULT_XSD_PATH, DEFAULT_XSL_PATH
+    DEFAULT_XSD_PATH = new_xsd
+    DEFAULT_XSL_PATH = new_xsl
+    if "TAB_CONTEXT" in globals():
+        TAB_CONTEXT["DEFAULT_XSD_PATH"] = DEFAULT_XSD_PATH
+        TAB_CONTEXT["DEFAULT_XSL_PATH"] = DEFAULT_XSL_PATH
+
 
 # -----------------------------------------------------------------------------
 # Misc helpers
@@ -185,6 +280,8 @@ def xs_duration_hint() -> str:
 # Data‑editor wrapper
 
 def data_editor_df(df: pd.DataFrame, key: str, **kwargs) -> pd.DataFrame:
+    if is_read_only_mode():
+        kwargs.setdefault("disabled", True)
     try:
         updated = st.data_editor(df, key=key, **kwargs)
     except TypeError:
@@ -225,6 +322,12 @@ def load_qudt():
         res[qn] = [u.split("/")[-1] for u in g.objects(s, Q.applicableUnit)] or ["Custom"]
     return res
 qudt_quantities = load_qudt()
+
+
+def refresh_qudt() -> None:
+    globals()["qudt_quantities"] = load_qudt()
+    if "TAB_CONTEXT" in globals():
+        TAB_CONTEXT["qudt_quantities"] = qudt_quantities
 
 # Factories used later (Properties tab)
 
@@ -679,6 +782,14 @@ def load_xml_into_state(xml_bytes: bytes):
         if embedded_files:
             st.session_state.embedded_files = embedded_files
 
+        has_signature = root.find(".//ds:Signature", ns) is not None
+        st.session_state.loaded_has_signature = has_signature
+        if has_signature:
+            set_read_only_mode(True)
+            st.session_state.signed_xml = xml_bytes
+        else:
+            st.session_state.signed_xml = None
+
         # Mark template as loaded only if parsing succeeded
         st.session_state.template_loaded = True
         # Removed sidebar status message
@@ -722,13 +833,43 @@ SESSION_DEFAULTS = {
     "validity_type": "Until Revoked", "raw_validity_period": "",
     "date_of_issue": date.today(), "specific_time": date.today(),
     "template_loaded": False,
+    "app_mode": "editor",
+    "read_only_toggle": False,
+    "loaded_has_signature": False,
+    "signing_credentials": {},
+    "signature_method": None,
+    "signature_secret": "",
+    "signed_xml": None,
+    "generated_xml": None,
+    "signature_verification": None,
+    "signature_error": None,
+    "generated_private_key_pem": None,
+    "generated_certificate_pem": None,
 }
 for k, v in SESSION_DEFAULTS.items():
     if k not in st.session_state:
         st.session_state[k] = v
 
+
+def set_read_only_mode(enabled: bool) -> None:
+    st.session_state.app_mode = "read-only" if enabled else "editor"
+    st.session_state.read_only_toggle = enabled
+    if not enabled:
+        st.session_state.signed_xml = None
+        st.session_state.signature_verification = None
+        st.session_state.signature_error = None
+
 # -----------------------------------------------------------------------------
 # Sidebar utilities (minimal – with schema validation feedback)
+st.sidebar.markdown("### Mode")
+mode_checkbox = st.sidebar.checkbox(
+    "🔒 Read-only mode",
+    value=st.session_state.read_only_toggle,
+    help="When enabled, form fields are locked. Signed XML loads default to this mode.",
+)
+if mode_checkbox != st.session_state.read_only_toggle:
+    set_read_only_mode(mode_checkbox)
+
 xml_template = st.sidebar.file_uploader("Load XML file", type=["xml"])
 if xml_template:
     xml_bytes = xml_template.getvalue()
@@ -751,412 +892,6 @@ if xml_template:
 
 if st.sidebar.button("Reset All"):
     st.session_state.clear(); st.rerun()
-
-# -----------------------------------------------------------------------------
-# Main Tabs list
-tabs = st.tabs([
-    "Administrative Data", "Materials", "Properties", "Statements",
-    "Comments & Documents", "Digital Signature", "Validate & Export", "Help", "Settings"
-])
-
-# -----------------------------------------------------------------------------
-# TAB 0 – Administrative Data (unchanged from rev2 except duration help)
-# -----------------------------------------------------------------------------
-with tabs[0]:
-    with st.expander("Basic Information", expanded=True):
-        col1, col2, col3 = st.columns([3, 3, 1])
-        with col1:
-            st.selectbox(
-                "Title of the Document",
-                ALLOWED_TITLES,
-                key="title_option",
-                placeholder="Select a document type...",
-                index=None,
-                format_func=lambda x: re.sub(r'(?<!^)(?=[A-Z])', ' ', x).title(),
-            )
-        # Initialize persistent_id_value if it doesn't exist
-        if "persistent_id_value" not in st.session_state:
-            st.session_state.persistent_id_value = ""
-
-        # Define the callback function to generate UUID
-        def generate_uuid():
-            st.session_state.persistent_id_value = str(uuid.uuid4())
-
-        with col2:
-            # Use the value parameter to set the text input's value from session state
-            st.text_input(
-                "Persistent Document Identifier",
-                value=st.session_state.persistent_id_value,
-                key="persistent_id",
-                help="A globally unique, permanent identifier (e.g. UUID).",
-            )
-            # Update the session state when the text input changes
-            if "persistent_id" in st.session_state:
-                st.session_state.persistent_id_value = st.session_state.persistent_id
-
-        with col3:
-            # Add some vertical spacing
-            st.write("")
-            # Create the button with the callback
-            if st.button("Generate", key="pid_gen", on_click=generate_uuid):
-                pass
-
-        st.markdown("#### Document Identifiers")
-        for didx, did in enumerate(st.session_state.documentIdentifiers):
-            cols = st.columns([2, 3, 4, 1])
-            did["scheme"] = cols[0].text_input("Scheme", did.get("scheme", ""), key=f"doc_scheme_{didx}")
-            did["value"] = cols[1].text_input("Value", did.get("value", ""), key=f"doc_value_{didx}")
-            did["link"] = cols[2].text_input("Link", did.get("link", ""), key=f"doc_link_{didx}")
-            if cols[3].button("🗑️", key=f"del_doc_id_{didx}") and len(st.session_state.documentIdentifiers) > 1:
-                st.session_state.documentIdentifiers.pop(didx); st.rerun()
-        if st.button("➕ Add Identifier", key="add_doc_id"):
-            st.session_state.documentIdentifiers.append(INIT_ID.copy()); st.rerun()
-
-        # Period of Validity row with new help text
-        cols = st.columns([3, 3, 3])
-        with cols[0]:
-            v_type = st.selectbox("Period of Validity", ["Until Revoked", "Time After Dispatch", "Specific Time"],
-                                  key="validity_type")
-        if v_type == "Time After Dispatch":
-            # Create separate input boxes for years and months
-            with cols[1]:
-                sub_cols = st.columns(2)
-                with sub_cols[0]:
-                    years = st.number_input("Years", min_value=0, step=1, key="duration_y")
-                with sub_cols[1]:
-                    months = st.number_input("Months", min_value=0, max_value=11, step=1, key="duration_m")
-
-            # Dynamically build and display the ISO 8601 string
-            with cols[2]:
-                iso_parts = []
-                if years > 0:
-                    iso_parts.append(f"{years}Y")
-                if months > 0:
-                    iso_parts.append(f"{months}M")
-
-                # Only form the string if there is a duration entered
-                iso_duration = f"P{''.join(iso_parts)}" if iso_parts else ""
-
-                # Store the final, valid string for XML generation
-                st.session_state.raw_validity_period = iso_duration
-
-                st.write("ISO 8601 Format:")
-                if iso_duration:
-                    st.success(f"`{iso_duration}`")
-                else:
-                    # Display a placeholder if no duration is entered
-                    st.info("`P`")
-
-                st.date_input("Dispatch Date", key="date_of_issue")
-        elif v_type == "Specific Time":
-            with cols[1]:
-                st.date_input("Date", key="specific_time")
-            cols[2].markdown(" ")
-        else:
-            cols[1].markdown(" "); cols[2].markdown(" ")
-
-     # Reference Material Producer and Responsible Persons section remains unchanged.
-    with st.expander("Reference Material Producer and Responsible Persons", expanded=True):
-        with st.container():
-            for idx, prod in enumerate(st.session_state.producers):
-                # Use a container with a header instead of an expander
-                st.markdown(f"###### Reference Material Producer")
-                with st.container():
-                    # Name and contact info
-                    col1, col2 = st.columns(2)
-                    with col1:
-                        prod["producerName"] = st.text_input("Name", value=prod.get("producerName", ""), key=f"producerName_{idx}")
-                        prod["producerEmail"] = st.text_input("Email", value=prod.get("producerEmail", ""), key=f"producerEmail_{idx}")
-                        prod["producerPhone"] = st.text_input("Phone", value=prod.get("producerPhone", ""), key=f"producerPhone_{idx}")
-
-                    # Address info in a more compact layout
-                    with col2:
-                        addr_cols = st.columns([3, 1])
-                        with addr_cols[0]:
-                            prod["producerStreet"] = st.text_input("Street", value=prod.get("producerStreet", ""), key=f"producerStreet_{idx}")
-                        with addr_cols[1]:
-                            prod["producerStreetNo"] = st.text_input("No.", value=prod.get("producerStreetNo", ""), key=f"producerStreetNo_{idx}")
-
-                        city_cols = st.columns([1, 2, 1])
-                        with city_cols[0]:
-                            prod["producerPostCode"] = st.text_input("Post Code", value=prod.get("producerPostCode", ""), key=f"producerPostCode_{idx}")
-                        with city_cols[1]:
-                            prod["producerCity"] = st.text_input("City", value=prod.get("producerCity", ""), key=f"producerCity_{idx}")
-                        with city_cols[2]:
-                            prod["producerCountryCode"] = st.text_input("Country", value=prod.get("producerCountryCode", ""), key=f"producerCountryCode_{idx}")
-                        prod["producerFax"] = st.text_input("Fax", value=prod.get("producerFax", ""), key=f"producerFax_{idx}")
-
-                    st.markdown("#### Organization Identifiers")
-                    if not prod.get("organizationIdentifiers"):
-                        prod["organizationIdentifiers"] = [INIT_ID.copy()]
-                    for oid_idx, oid in enumerate(prod["organizationIdentifiers"]):
-                        cols_id = st.columns([2,3,4,1])
-                        oid["scheme"] = cols_id[0].text_input("Scheme", oid.get("scheme", ""), key=f"org_scheme_{idx}_{oid_idx}")
-                        oid["value"] = cols_id[1].text_input("Value", oid.get("value", ""), key=f"org_value_{idx}_{oid_idx}")
-                        oid["link"] = cols_id[2].text_input("Link", oid.get("link", ""), key=f"org_link_{idx}_{oid_idx}")
-                        if cols_id[3].button("🗑️", key=f"del_org_{idx}_{oid_idx}") and len(prod["organizationIdentifiers"])>1:
-                            prod["organizationIdentifiers"].pop(oid_idx); st.rerun()
-                    if st.button("➕ Add Identifier", key=f"add_org_{idx}"):
-                        prod["organizationIdentifiers"].append(INIT_ID.copy()); st.rerun()
-
-                    # if st.button("Remove", key=f"remove_prod_{idx}"):
-                    #     st.session_state.producers.pop(idx)
-                    #     st.rerun()
-
-                # Add a separator between producers
-
-            # if st.button("Add Producer", key="add_prod"):
-            #     st.session_state.producers.append({
-            #         "producerName": "",
-            #         "producerStreet": "",
-            #         "producerStreetNo": "",
-            #         "producerPostCode": "",
-            #         "producerCity": "",
-            #         "producerCountryCode": "",
-            #         "producerPhone": "",
-            #         "producerFax": "",
-            #         "producerEmail": ""
-            #     })
-            #     st.rerun()
-        st.markdown("---")
-
-        with st.container():
-            for idx, rp in enumerate(st.session_state.responsible_persons):
-                # Use a container with a header instead of an expander
-                st.markdown(f"###### Responsible Person {idx+1}")
-                with st.container():
-                    cols = st.columns([2, 2, 2])
-                    with cols[0]:
-                        rp["personName"] = st.text_input("Name", value=rp.get("personName", ""), key=f"rp_name_{idx}")
-                        rp["role"] = st.text_input("Role", value=rp.get("role", ""), key=f"rp_role_{idx}")
-                    with cols[1]:
-                        rp["description"] = st.text_area("Description", value=rp.get("description", ""), height=100, key=f"rp_desc_{idx}")
-                    with cols[2]:
-                        rp["mainSigner"] = st.checkbox("Main Signer", value=rp.get("mainSigner", False), key=f"rp_mainSigner_{idx}")
-                        rp["cryptElectronicSeal"] = st.checkbox("Electronic Seal", value=rp.get("cryptElectronicSeal", False), key=f"rp_cryptSeal_{idx}")
-                        rp["cryptElectronicSignature"] = st.checkbox("Electronic Signature", value=rp.get("cryptElectronicSignature", False), key=f"rp_cryptSig_{idx}")
-                        rp["cryptElectronicTimeStamp"] = st.checkbox("Electronic TimeStamp", value=rp.get("cryptElectronicTimeStamp", False), key=f"rp_cryptTS_{idx}")
-                    if st.button(f"Remove", key=f"remove_rp_{idx}"):
-                        st.session_state.responsible_persons.pop(idx)
-                        st.rerun()
-
-                # Add a separator between responsible persons
-                st.markdown("---")
-            if st.button("Add Responsible Person", key="add_rp"):
-                st.session_state.responsible_persons.append({
-                    "personName": "",
-                    "description": "",
-                    "role": "",
-                    "mainSigner": False,
-                    "cryptElectronicSeal": False,
-                    "cryptElectronicSignature": False,
-                    "cryptElectronicTimeStamp": False
-                })
-                st.rerun()
-# -----------------------------------------------------------------------------
-# TAB 1 – Materials (unchanged from rev2)
-# -----------------------------------------------------------------------------
-with tabs[1]:
-    # same content as rev2 for Materials
-    for i, mat in enumerate(st.session_state.materials):
-        with st.expander(f"Material {i+1}", expanded=True):
-            c1, c2 = st.columns(2)
-            with c1:
-                mat["name"] = st.text_input("Material Name", mat["name"], key=f"mat_name_{mat['uuid']}")
-                mat["materialClass"] = st.text_input("Material Class", mat["materialClass"], key=f"mat_class_{mat['uuid']}")
-                mat["itemQuantities"] = st.text_input("Item Quantities", mat["itemQuantities"], key=f"mat_iq_{mat['uuid']}")
-            with c2:
-                mat["description"] = st.text_area("Description", mat["description"], key=f"mat_desc_{mat['uuid']}")
-                mat["minimumSampleSize"] = st.text_input("Minimum Sample Size", mat["minimumSampleSize"], key=f"mat_min_{mat['uuid']}")
-                mat["isCertified"] = st.checkbox("Certified", mat["isCertified"], key=f"mat_cert_{mat['uuid']}")
-
-            st.markdown("#### Material Identifiers")
-            if not mat.get("materialIdentifiers"):
-                mat["materialIdentifiers"] = [INIT_ID.copy()]
-            for midx, mid in enumerate(mat["materialIdentifiers"]):
-                cols_id = st.columns([2,3,4,1])
-                mid["scheme"] = cols_id[0].text_input("Scheme", mid.get("scheme", ""), key=f"mat_scheme_{mat['uuid']}_{midx}")
-                mid["value"] = cols_id[1].text_input("Value", mid.get("value", ""), key=f"mat_value_{mat['uuid']}_{midx}")
-                mid["link"] = cols_id[2].text_input("Link", mid.get("link", ""), key=f"mat_link_{mat['uuid']}_{midx}")
-                if cols_id[3].button("🗑️", key=f"del_mat_id_{mat['uuid']}_{midx}") and len(mat["materialIdentifiers"])>1:
-                    mat["materialIdentifiers"].pop(midx); st.rerun()
-            if st.button("➕ Add Identifier", key=f"add_mat_id_{mat['uuid']}"):
-                mat["materialIdentifiers"].append(INIT_ID.copy()); st.rerun()
-
-            if st.button("Remove Material", key=f"rm_mat_{mat['uuid']}", disabled=len(st.session_state.materials)==1):
-                st.session_state.materials.pop(i); st.rerun()
-
-    if st.button("➕ Add Material", key="add_material"):
-        st.session_state.materials.append({
-            "uuid": str(uuid.uuid4()), "name": "", "description": "", "materialClass": "",
-            "minimumSampleSize": "", "itemQuantities": "", "isCertified": False,
-            "materialIdentifiers": [INIT_ID.copy()],
-        }); st.rerun()
-
-# -----------------------------------------------------------------------------
-# --- TAB 2 – Properties starts below (placeholder) ---
-# -----------------------------------------------------------------------------
-
-# --- Tab 2: Materials Properties (Editable Material Properties Tables) ---
-# --- Tab 2: Materials Properties (modified) ---
-with tabs[2]:
-    # Loop over the two fixed materialProperties sets.
-    for mp in st.session_state.materialProperties:
-        mp_uuid = mp.get("uuid")
-
-        # Use the set's name in the expander title
-        with st.expander(mp.get("name"), expanded=True):
-            # Main Material Properties data
-            col1, col2 = st.columns(2)
-            with col1:
-                mp["id"] = st.text_input("ID (optional)", value=mp.get("id", ""), key=f"mp_id_{mp_uuid}")
-                st.text_input("Name", value=mp.get("displayName", ""), key=f"mp_name_{mp_uuid}", disabled=True)
-            with col2:
-                mp["description"] = st.text_area("Description", value=mp.get("description", ""),
-                                                 key=f"mp_desc_{mp_uuid}")
-                mp["procedures"] = st.text_area("Procedures", value=mp.get("procedures", ""), key=f"mp_proc_{mp_uuid}")
-
-            st.markdown("---")
-
-            # For each measurement result table
-            for res_idx, result in enumerate(mp.get("results", [])):
-                st.markdown(f"##### Table {res_idx + 1}")
-                c1, c2 = st.columns([4, 1])
-                with c1:
-                    result["result_name"] = st.text_input("Table Name", value=result.get("result_name", ""),
-                                                          key=f"res_name_{mp_uuid}_{res_idx}")
-                with c2:
-                    if st.button("Remove Table", key=f"remove_res_{mp_uuid}_{res_idx}"):
-                        mp["results"].pop(res_idx)
-                        st.rerun()
-
-                result["description"] = st.text_area("Table Description", value=result.get("description", ""),
-                                                     key=f"res_desc_{mp_uuid}_{res_idx}")
-
-                # --- START OF CRITICAL CHANGE BLOCK ---
-                # Ensure original_df has "#" column populated before passing to data_editor
-                current_df = result["quantities"].copy()
-                if not current_df.empty:
-                    current_df["#"] = range(1, len(current_df) + 1)
-                else:
-                    # If empty, ensure "#" column exists for display
-                    current_df["#"] = pd.Series(dtype='int')
-
-                # Keep a copy for comparison AFTER potentially adding row numbers for display
-                original_df_for_comparison = current_df.copy()
-
-                # Display the data editor and get the edited dataframe back
-                edited_df = st.data_editor(
-                    current_df,  # Pass the potentially re-numbered df for display
-                    num_rows="dynamic",
-                    hide_index=True,  # This hides the extra index column
-                    disabled=["#", "D-SI Unit", "Identifier Scheme", "Identifier Value", "Identifier Link"],
-                    key=f"quantities_{mp_uuid}_{res_idx}"
-                )
-
-                # Check if the user has actually made an edit (row count or values changed)
-                # Compare edited_df to original_df_for_comparison which already has numbering for existing rows
-                if len(edited_df) != len(original_df_for_comparison) or not edited_df.equals(
-                        original_df_for_comparison):
-                    # Only re-calculate D-SI and re-assign quantities, numbering is handled above
-                    dsi_values = [
-                        convert_to_dsi(row.get("Value"), row.get("Unit"))
-                        for index, row in edited_df.iterrows()
-                    ]
-                    edited_df["D-SI Unit"] = dsi_values
-
-                    # Re-apply row numbering for the new state of edited_df
-                    # This ensures new rows added by "dynamic" are numbered correctly in the *next* rerun
-                    if not edited_df.empty:
-                        edited_df["#"] = range(1, len(edited_df) + 1)
-                    else:
-                        edited_df["#"] = pd.Series(dtype='int')
-
-                    result["quantities"] = edited_df
-                    st.rerun()
-                # --- END OF CRITICAL CHANGE BLOCK ---
-
-                qlen = len(edited_df)  # Use edited_df as it's the current state after potential updates
-                if qlen > 0:
-                    st.markdown("###### Edit Identifiers for a Row")
-                    sel = st.number_input("Select Row #", min_value=1, max_value=qlen, step=1,
-                                          key=f"row_sel_{mp_uuid}_{res_idx}")
-                    row_index = sel - 1  # Adjust for 0-based index
-
-                    if "identifiers" not in result:
-                        result["identifiers"] = [[] for _ in range(qlen)]
-
-                    # Ensure identifiers list has enough empty lists for new rows
-                    while len(result["identifiers"]) < qlen:
-                        result["identifiers"].append([])
-
-                    current_ids = result["identifiers"][row_index]
-                    for pid_idx, pid in enumerate(current_ids):
-                        cols_id = st.columns([2, 3, 4, 1])
-                        pid["scheme"] = cols_id[0].text_input("Scheme", pid.get("scheme", ""),
-                                                              key=f"prop_scheme_{mp_uuid}_{res_idx}_{row_index}_{pid_idx}")
-                        pid["value"] = cols_id[1].text_input("Value", pid.get("value", ""),
-                                                             key=f"prop_value_{mp_uuid}_{res_idx}_{row_index}_{pid_idx}")
-                        pid["link"] = cols_id[2].text_input("Link", pid.get("link", ""),
-                                                            key=f"prop_link_{mp_uuid}_{res_idx}_{row_index}_{pid_idx}")
-                        if cols_id[3].button("🗑️", key=f"del_prop_id_{mp_uuid}_{res_idx}_{row_index}_{pid_idx}"):
-                            current_ids.pop(pid_idx)
-                            st.rerun()
-
-                    if st.button("Add Identifier for this Row", key=f"add_prop_id_{mp_uuid}_{res_idx}_{row_index}"):
-                        current_ids.append(INIT_ID.copy())
-                        st.rerun()
-
-                    # Update the main identifiers list and the flattened columns in the dataframe
-                    result["identifiers"][row_index] = current_ids
-                    # Ensure loc doesn't error on empty current_ids
-                    if not edited_df.empty:  # Only update if there are rows
-                        if current_ids:
-                            edited_df.loc[row_index, "Identifier Scheme"] = current_ids[0].get("scheme", "")
-                            edited_df.loc[row_index, "Identifier Value"] = current_ids[0].get("value", "")
-                            edited_df.loc[row_index, "Identifier Link"] = current_ids[0].get("link", "")
-                        else:
-                            edited_df.loc[row_index, ["Identifier Scheme", "Identifier Value", "Identifier Link"]] = ""
-                    result["quantities"] = edited_df
-
-                st.markdown("---")
-                st.markdown("**Default Uncertainty Values:**")
-                col1, col2, col3 = st.columns([2, 2, 2])
-                with col1:
-                    local_coverage_factor = st.number_input("Coverage Factor", min_value=1.0, max_value=10.0, value=2.0,
-                                                            step=0.1, key=f"local_cf_{mp_uuid}_{res_idx}")
-                with col2:
-                    local_coverage_probability = st.number_input("Probability", min_value=0.0, max_value=1.0,
-                                                                 value=0.95, step=0.01,
-                                                                 key=f"local_cp_{mp_uuid}_{res_idx}")
-                with col3:
-                    local_distribution = st.selectbox("Distribution", ["normal", "log-normal", "uniform"], index=0,
-                                                      key=f"local_dist_{mp_uuid}_{res_idx}")
-
-                if st.button("Apply Defaults to All Rows", key=f"apply_defaults_{mp_uuid}_{res_idx}"):
-                    if not edited_df.empty:
-                        edited_df["Coverage Factor"] = local_coverage_factor
-                        edited_df["Coverage Probability"] = local_coverage_probability
-                        edited_df["Distribution"] = local_distribution
-                        result["quantities"] = edited_df
-                    st.rerun()
-
-                st.markdown("---")
-
-            if st.button("Add Table", key=f"add_result_{mp_uuid}"):
-                mp.setdefault("results", []).append(create_empty_result())
-                st.rerun()
-
-    # with col_right:
-    #     # Commented out quantity selection and QUDT selection
-    #     # st.markdown("Quantity Selection", help="This panel shows available quantity types and their units from the QUDT ontology. Select a quantity to see applicable units.",)
-    #     # st.session_state.selected_quantity = st.selectbox("Type", list(qudt_quantities.keys()) + ["Custom"], key="quantity_select")
-    #     # st.session_state.selected_unit = st.selectbox("Unit", qudt_quantities.get(st.session_state.selected_quantity, ["Custom"]), key="unit_select")
-    #     # st.markdown("---")
-
-    #     # Removed uncertainty fields from right column - now they are under each table
-    #     #st.write("Properties configuration panel")
-
 
 def add_if_valid(parent, tag, value, ns):
     """Adds a subelement with tag to parent if value is not None, empty, or NaN.
@@ -1350,62 +1085,6 @@ def export_materialProperties(ns_drmd, ns_dcc, ns_si):
     return mp_list_elem
 
 
-with tabs[3]:
-
-    # Official Statements (using dcc:richContentType structure)
-    with st.expander("ISO 17034 Statements", expanded=True):
-
-        # Intended Use
-        content_val = st.text_area("Intended Use", value=st.session_state.official_statements.get("intendedUse", {}).get("content", ""), key="official_content_intendedUse")
-        st.session_state.official_statements["intendedUse"] = {"name": "Intended Use", "content": content_val}
-
-        # Commutability
-        content_val = st.text_area("Commutability", value=st.session_state.official_statements.get("commutability", {}).get("content", ""), key="official_content_commutability")
-        st.session_state.official_statements["commutability"] = {"name": "Commutability", "content": content_val}
-
-        # Storage Information
-        content_val = st.text_area("Storage Information", value=st.session_state.official_statements.get("storageInformation", {}).get("content", ""), key="official_content_storageInformation")
-        st.session_state.official_statements["storageInformation"] = {"name": "Storage Information", "content": content_val}
-
-        # Instructions For Handling And Use
-        content_val = st.text_area("Instructions For Handling And Use", value=st.session_state.official_statements.get("instructionsForHandlingAndUse", {}).get("content", ""), key="official_content_instructionsForHandlingAndUse")
-        st.session_state.official_statements["instructionsForHandlingAndUse"] = {"name": "Instructions For Handling And Use", "content": content_val}
-
-        # Metrological Traceability
-        content_val = st.text_area("Metrological Traceability", value=st.session_state.official_statements.get("metrologicalTraceability", {}).get("content", ""), key="official_content_metrologicalTraceability")
-        st.session_state.official_statements["metrologicalTraceability"] = {"name": "Metrological Traceability", "content": content_val}
-
-        # Health And Safety Information
-        content_val = st.text_area("Health And Safety Information", value=st.session_state.official_statements.get("healthAndSafetyInformation", {}).get("content", ""), key="official_content_healthAndSafetyInformation")
-        st.session_state.official_statements["healthAndSafetyInformation"] = {"name": "Health And Safety Information", "content": content_val}
-
-        # Subcontractors
-        content_val = st.text_area("Subcontractors", value=st.session_state.official_statements.get("subcontractors", {}).get("content", ""), key="official_content_subcontractors")
-        st.session_state.official_statements["subcontractors"] = {"name": "Subcontractors", "content": content_val}
-
-        # Legal Notice
-        content_val = st.text_area("Legal Notice", value=st.session_state.official_statements.get("legalNotice", {}).get("content", ""), key="official_content_legalNotice")
-        st.session_state.official_statements["legalNotice"] = {"name": "Legal Notice", "content": content_val}
-
-        # Reference To Certification Report
-        content_val = st.text_area("Reference To Certification Report", value=st.session_state.official_statements.get("referenceToCertificationReport", {}).get("content", ""), key="official_content_referenceToCertificationReport")
-        st.session_state.official_statements["referenceToCertificationReport"] = {"name": "Reference To Certification Report", "content": content_val}
-
-    # Custom Statements (all exported as <drmd:statement>)
-    with st.expander("Other Statements", expanded=True):
-        for idx, cs in enumerate(st.session_state.custom_statements):
-            with st.container():
-                # We ignore any custom tag; the export will use <drmd:statement>
-                cs_name = st.text_input(f" Statement {idx+1} - Name", value=cs.get("name", "").strip(), key=f"cs_name_{idx}")
-                cs_content = st.text_area(f" Statement {idx+1} - Content", value=cs.get("content", "").strip(), key=f"cs_content_{idx}")
-                st.session_state.custom_statements[idx] = {"name": cs_name, "content": cs_content}
-                if st.button(f"Remove", key=f"remove_cs_{idx}"):
-                    st.session_state.custom_statements.pop(idx)
-                    st.rerun()
-        if st.button("Add Statement", key="add_cs"):
-            st.session_state.custom_statements.append({"name": "", "content": ""})
-            st.rerun()
-
 
 def export_statements(ns_drmd, ns_dcc):
     # Create the <drmd:statements> element.
@@ -1450,486 +1129,33 @@ def export_statements(ns_drmd, ns_dcc):
 
     return statements_elem
 
-import base64
-
-# --- Tab 4: Comments & Documents ---
-with tabs[4]:
-
-    # Single Comment (instead of multiple separate comment elements)
-    st.markdown("###### Comment")
-    comment = st.text_area("Enter your comment", value=st.session_state.get("comment", ""), key="comment")
-
-    # --- Document Upload ---
-    st.markdown("###### Upload Document")
-    # Allow only one file upload (no multiple files)
-    attachment = st.file_uploader("Attach Document", type=["pdf", "doc", "docx", "txt"], key="attachment")
-
-    # Display currently loaded embedded document (if any)
-    if st.session_state.get("embedded_files"):
-        st.subheader("Existing Document from XML")
-        # Only display the first one.
-        file = st.session_state.embedded_files[0]
-        col1, col2, col3 = st.columns([4, 2, 1])
-        col1.markdown(f"📄 **{file['name']}**")
-        col1.text(f"Type: {file['mimeType']}")
-        col2.download_button(
-            label="Download",
-            data=file["data"],
-            file_name=file["name"],
-            mime=file["mimeType"],
-            key="download_embedded"
-        )
-        if col3.button("❌ Remove", key="remove_embedded"):
-            st.session_state.embedded_files.pop(0)
-            st.rerun()
-
-# --- Export Functions for Comments & Document ---
-
-def export_comment(ns_drmd):
-    """Generate a single <comment> element if a comment is provided."""
-    comment_text = st.session_state.get("comment", "").strip()
-    if comment_text:
-        comment_elem = ET.Element(f"{{{ns_drmd}}}comment")
-        comment_elem.text = comment_text
-        return comment_elem
-    return None
-
-def export_document(ns_drmd, ns_dcc):
-    """Generate a single <document> element from the uploaded attachment,
-       or from embedded_files if no attachment is present.
-    """
-    # Prefer the attachment uploaded in the UI.
-    if st.session_state.get("attachment") is not None:
-        uploaded_file = st.session_state.attachment
-        file_content = uploaded_file.getvalue()
-        encoded_content = base64.b64encode(file_content).decode('utf-8')
-        doc_elem = ET.Element(f"{{{ns_drmd}}}document")
-        ET.SubElement(doc_elem, f"{{{ns_dcc}}}fileName").text = uploaded_file.name
-        ET.SubElement(doc_elem, f"{{{ns_dcc}}}mimeType").text = uploaded_file.type or "application/octet-stream"
-        ET.SubElement(doc_elem, f"{{{ns_dcc}}}dataBase64").text = encoded_content
-        return doc_elem
-    # Otherwise, if an embedded file exists, use the first one.
-    if st.session_state.get("embedded_files"):
-        file = st.session_state.embedded_files[0]
-        doc_elem = ET.Element(f"{{{ns_drmd}}}document")
-        ET.SubElement(doc_elem, f"{{{ns_dcc}}}fileName").text = file["name"]
-        ET.SubElement(doc_elem, f"{{{ns_dcc}}}mimeType").text = file["mimeType"]
-        ET.SubElement(doc_elem, f"{{{ns_dcc}}}dataBase64").text = base64.b64encode(file["data"]).decode('utf-8')
-        return doc_elem
-    return None
-
-    # # Process existing embedded files
-    # if "embedded_files" in st.session_state:
-    #     for file in st.session_state.embedded_files:
-    #         doc_elem = ET.Element(f"{{{ns_drmd}}}document")
-
-    #         ET.SubElement(doc_elem, f"{{{ns_dcc}}}fileName").text = file["name"]
-    #         ET.SubElement(doc_elem, f"{{{ns_dcc}}}mimeType").text = file["mimeType"]
-    #         ET.SubElement(doc_elem, f"{{{ns_dcc}}}dataBase64").text = base64.b64encode(file["data"]).decode('utf-8')
-
-    #         document_elements.append(doc_elem)
-
-    # return document_elements
-
-# --- Tab 5: Digital Signature ---
-with tabs[5]:
-    st.write("Under construction ...")
-
-with tabs[6]:
-
-    # Top row with Generate XML button and validation status
-    col1, col2 = st.columns([2, 3])
-
-    with col1:
-        generate_button = st.button("Generate XML", key="generate_xml", use_container_width=True)
-
-    # Only show this placeholder initially
-    with col2:
-        if not generate_button:
-            st.write("Click the button to generate XML from your entered data.")
-
-    if generate_button:
-        # Define namespaces and register them.
-        ns_drmd = "https://example.org/drmd"
-        ns_dcc = "https://ptb.de/dcc"
-        ns_si = "https://ptb.de/si"
-        DS_NS = "http://www.w3.org/2000/09/xmldsig#"
-        ET.register_namespace("drmd", ns_drmd)
-        ET.register_namespace("dcc", ns_dcc)
-        ET.register_namespace("si", ns_si)
-        ET.register_namespace("ds", DS_NS)
-
-        # Create the root element.
-        root = ET.Element(f"{{{ns_drmd}}}digitalReferenceMaterialDocument", attrib={"schemaVersion": "0.3.0"})
-
-        # --- Build administrativeData ---
-        admin_data = ET.SubElement(root, f"{{{ns_drmd}}}administrativeData")
-        # coreData: title, uniqueIdentifier, documentIdentifiers, validity.
-        core_data = ET.SubElement(admin_data, f"{{{ns_drmd}}}coreData")
-        ET.SubElement(core_data, f"{{{ns_drmd}}}titleOfTheDocument").text = st.session_state.title_option
-        ET.SubElement(core_data, f"{{{ns_drmd}}}uniqueIdentifier").text = st.session_state.persistent_id_value
-        if st.session_state.documentIdentifiers:
-            export_identifier_list(core_data, "documentIdentifiers", st.session_state.documentIdentifiers, ns_drmd)
-        # Validity (simplified example)
-        validity_elem = ET.SubElement(core_data, f"{{{ns_drmd}}}validity")
-        if st.session_state.validity_type == "Time After Dispatch":
-            tad = ET.SubElement(validity_elem, f"{{{ns_drmd}}}timeAfterDispatch")
-            ET.SubElement(tad, f"{{{ns_drmd}}}dispatchDate").text = str(st.session_state.date_of_issue)
-            ET.SubElement(tad, f"{{{ns_drmd}}}period").text = st.session_state.raw_validity_period
-        elif st.session_state.validity_type == "Specific Time":
-            ET.SubElement(validity_elem, f"{{{ns_drmd}}}specificTime").text = str(st.session_state.specific_time)
-        else:
-            ET.SubElement(validity_elem, f"{{{ns_drmd}}}untilRevoked").text = "true"
-
-        # Materials: using the list from the Materials form.
-        materials_elem = ET.SubElement(root, f"{{{ns_drmd}}}materials")
-        if not st.session_state.materials:
-            # If no material was entered, add a dummy material.
-            dummy = ET.SubElement(materials_elem, f"{{{ns_drmd}}}material")
-            dummy_name = ET.SubElement(dummy, f"{{{ns_drmd}}}name")
-            ET.SubElement(dummy_name, f"{{{ns_dcc}}}content", attrib={"lang": "en"}).text = "Dummy Material"
-        else:
-            for material in st.session_state.materials:
-                mat_elem = ET.SubElement(materials_elem, f"{{{ns_drmd}}}material")
-                name_elem = ET.SubElement(mat_elem, f"{{{ns_drmd}}}name")
-                ET.SubElement(name_elem, f"{{{ns_dcc}}}content", attrib={"lang": "en"}).text = material.get("name", "")
-                if (material.get("description", "") or "").strip():
-                    desc_elem = ET.SubElement(mat_elem, f"{{{ns_drmd}}}description")
-                    ET.SubElement(desc_elem, f"{{{ns_dcc}}}content", attrib={"lang": "en"}).text = material.get("description", "")
-                # minimumSampleSize (required) – using a default value "0" if empty.
-                min_sample_elem = ET.SubElement(mat_elem, f"{{{ns_drmd}}}minimumSampleSize")
-                iq_elem = ET.SubElement(min_sample_elem, f"{{{ns_dcc}}}itemQuantity")
-                realList_elem = ET.SubElement(iq_elem, f"{{{ns_si}}}realListXMLList")
-                val_elem = ET.Element(f"{{{ns_si}}}valueXMLList")
-                val_elem.text = (material.get("minimumSampleSize", "").strip() or "0")
-                unit_elem = ET.Element(f"{{{ns_si}}}unitXMLList")
-                unit_elem.text = ""
-                realList_elem.append(val_elem)
-                realList_elem.append(unit_elem)
-                # Optional: itemQuantities
-                if (material.get("itemQuantities", "") or "").strip():
-                    itemQuant_elem = ET.SubElement(mat_elem, f"{{{ns_drmd}}}itemQuantities")
-                    dummy_item = ET.SubElement(itemQuant_elem, f"{{{ns_dcc}}}itemQuantity")
-                    dummy_rl = ET.SubElement(dummy_item, f"{{{ns_si}}}realListXMLList")
-                    ET.SubElement(dummy_rl, f"{{{ns_si}}}valueXMLList").text = material.get("itemQuantities", "")
-                    ET.SubElement(dummy_rl, f"{{{ns_si}}}unitXMLList").text = ""
-                if material.get("materialIdentifiers"):
-                    export_identifier_list(mat_elem, "materialIdentifiers", material["materialIdentifiers"], ns_drmd)
-
-        # Reference Material Producer
-        if not st.session_state.producers:
-            prod_elem = ET.SubElement(admin_data, f"{{{ns_drmd}}}referenceMaterialProducer")
-            prod_name_elem = ET.SubElement(prod_elem, f"{{{ns_drmd}}}name")
-            ET.SubElement(prod_name_elem, f"{{{ns_dcc}}}content", attrib={"lang": "en"}).text = "Dummy Producer"
-        else:
-            for prod in st.session_state.producers:
-                prod_elem = ET.SubElement(admin_data, f"{{{ns_drmd}}}referenceMaterialProducer")
-                prod_name_elem = ET.SubElement(prod_elem, f"{{{ns_drmd}}}name")
-                ET.SubElement(prod_name_elem, f"{{{ns_dcc}}}content", attrib={"lang": "en"}).text = prod.get("producerName", "")
-                contact_elem = ET.SubElement(prod_elem, f"{{{ns_drmd}}}contact")
-                contact_name_elem = ET.SubElement(contact_elem, f"{{{ns_dcc}}}name")
-                ET.SubElement(contact_name_elem, f"{{{ns_dcc}}}content", attrib={"lang": "en"}).text = prod.get("contactName", prod.get("producerName", "Contact Name"))
-                if (prod.get("producerEmail", "") or "").strip():
-                    ET.SubElement(contact_elem, f"{{{ns_dcc}}}eMail").text = prod.get("producerEmail", "")
-                if (prod.get("producerPhone", "") or "").strip():
-                    ET.SubElement(contact_elem, f"{{{ns_dcc}}}phone").text = prod.get("producerPhone", "")
-                if (prod.get("producerFax", "") or "").strip():
-                    ET.SubElement(contact_elem, f"{{{ns_dcc}}}fax").text = prod.get("producerFax", "")
-                if (prod.get("producerStreet", "") or prod.get("producerStreetNo", "") or prod.get("producerPostCode", "")
-                    or prod.get("producerCity", "") or prod.get("producerCountryCode", "")):
-                    location_elem = ET.SubElement(contact_elem, f"{{{ns_dcc}}}location")
-                    if (prod.get("producerStreet", "") or "").strip():
-                        ET.SubElement(location_elem, f"{{{ns_dcc}}}street").text = prod.get("producerStreet", "")
-                    if (prod.get("producerStreetNo", "") or "").strip():
-                        ET.SubElement(location_elem, f"{{{ns_dcc}}}streetNo").text = prod.get("producerStreetNo", "")
-                    if (prod.get("producerPostCode", "") or "").strip():
-                        ET.SubElement(location_elem, f"{{{ns_dcc}}}postCode").text = prod.get("producerPostCode", "")
-                    if (prod.get("producerCity", "") or "").strip():
-                        ET.SubElement(location_elem, f"{{{ns_dcc}}}city").text = prod.get("producerCity", "")
-                if (prod.get("producerCountryCode", "") or "").strip():
-                        ET.SubElement(location_elem, f"{{{ns_dcc}}}countryCode").text = prod.get("producerCountryCode", "")
-                if prod.get("organizationIdentifiers"):
-                    export_identifier_list(prod_elem, "organizationIdentifiers", prod["organizationIdentifiers"], ns_drmd)
-
-        # Responsible Persons
-        if not st.session_state.responsible_persons:
-            respPersons_elem = ET.SubElement(admin_data, f"{{{ns_drmd}}}respPersons")
-            rp_elem = ET.SubElement(respPersons_elem, f"{{{ns_dcc}}}respPerson")
-            person_elem = ET.SubElement(rp_elem, f"{{{ns_dcc}}}person")
-            name_elem = ET.SubElement(person_elem, f"{{{ns_dcc}}}name")
-            ET.SubElement(name_elem, f"{{{ns_dcc}}}content", attrib={"lang": "en"}).text = "Dummy Person"
-            ET.SubElement(rp_elem, f"{{{ns_dcc}}}role").text = "Dummy Role"
-        else:
-            respPersons_elem = ET.SubElement(admin_data, f"{{{ns_drmd}}}respPersons")
-            for rp in st.session_state.responsible_persons:
-                rp_elem = ET.SubElement(respPersons_elem, f"{{{ns_dcc}}}respPerson")
-                person_elem = ET.SubElement(rp_elem, f"{{{ns_dcc}}}person")
-                name_elem = ET.SubElement(person_elem, f"{{{ns_dcc}}}name")
-                ET.SubElement(name_elem, f"{{{ns_dcc}}}content", attrib={"lang": "en"}).text = rp.get("personName", "")
-                if (rp.get("description", "") or "").strip():
-                    desc_elem = ET.SubElement(rp_elem, f"{{{ns_dcc}}}description")
-                    ET.SubElement(desc_elem, f"{{{ns_dcc}}}content", attrib={"lang": "en"}).text = rp.get("description", "")
-                if (rp.get("role", "") or "").strip():
-                    ET.SubElement(rp_elem, f"{{{ns_dcc}}}role").text = rp.get("role", "")
-                if rp.get("mainSigner", False):
-                    ET.SubElement(rp_elem, f"{{{ns_dcc}}}mainSigner").text = "true"
-                if rp.get("cryptElectronicSeal", False):
-                    ET.SubElement(rp_elem, f"{{{ns_dcc}}}cryptElectronicSeal").text = "true"
-                if rp.get("cryptElectronicSignature", False):
-                    ET.SubElement(rp_elem, f"{{{ns_dcc}}}cryptElectronicSignature").text = "true"
-                if rp.get("cryptElectronicTimeStamp", False):
-                    ET.SubElement(rp_elem, f"{{{ns_dcc}}}cryptElectronicTimeStamp").text = "true"
-
-        # Prepare statements section (append later to maintain schema order)
-        statements_elem = export_statements(ns_drmd, ns_dcc)
-
-    # --- Material Properties ---
-         # Next: materialPropertiesList.
-        mp_list_elem = export_materialProperties(ns_drmd, ns_dcc, ns_si)
-        root.append(mp_list_elem)
-        # Now append statements after materialPropertiesList to respect sequence order
-        root.append(statements_elem)
-
-        # 3️ Add a single <comment> element, if provided.
-        comment_elem = export_comment(ns_drmd)
-        if comment_elem is not None:
-            root.append(comment_elem)
-
-        # 4️ Add a single <document> element, if provided.
-        doc_elem = export_document(ns_drmd, ns_dcc)
-        if doc_elem is not None:
-            root.append(doc_elem)
-
-
-        if st.session_state.get("digital_signature_cert"):
-            ds_elem = ET.SubElement(root, f"{{{DS_NS}}}Signature")
-            ds_elem.text = st.session_state.digital_signature_cert.name
-
-        # Pretty-print XML.
-        xml_str = ET.tostring(root, encoding="utf-8")
-        try:
-            from xml.dom import minidom
-            reparsed = minidom.parseString(xml_str)
-            pretty_xml = reparsed.toprettyxml(indent="  ")
-        except Exception as e:
-            st.error(f"Error during pretty-printing XML: {e}")
-            pretty_xml = xml_str.decode("utf-8")
-
-        # Validate XML against schema
-        is_valid = False
-        validation_message = ""
-        try:
-            schema = xmlschema.XMLSchema(DEFAULT_XSD_PATH)
-            is_valid = schema.is_valid(pretty_xml)
-            if not is_valid:
-                # Get error log details
-                errors = schema.validate(pretty_xml, use_defaults=False)
-                validation_message = str(errors)
-        except Exception as e:
-            validation_message = f"Schema validation failed: {e}"
-
-        # --- XSL Transformation to HTML ---
-        try:
-            # Parse the XSL file
-            xslt_doc = etree.parse(DEFAULT_XSL_PATH)
-            transform = etree.XSLT(xslt_doc)
-            # Parse the generated XML
-            xml_doc = etree.fromstring(pretty_xml.encode("utf-8"))
-            # Transform XML to HTML
-            result_tree = transform(xml_doc)
-            html_output = etree.tostring(result_tree, pretty_print=True, encoding="utf-8").decode("utf-8")
-        except Exception as e:
-            st.error(f"XSL Transformation Error: {e}")
-            html_output = ""
-
-        # Download buttons row
-        col1, col2, col3 = st.columns([1, 1, 2])
-        with col1:
-            st.download_button("Download HTML", data=html_output, file_name="certificate.html", mime="text/html", use_container_width=True)
-        with col2:
-            st.download_button("Download XML", data=pretty_xml, file_name="material_properties.xml", mime="application/xml", use_container_width=True)
-        with col3:
-            if is_valid:
-                st.success("XML is valid against the schema!")
-            else:
-                st.error("XML is NOT valid against the schema!")
-
-        # HTML preview (expanded by default)
-        with st.expander("HTML Preview", expanded=True):
-            st.components.v1.html(html_output, height=600, scrolling=True)
-
-        # XML content (collapsed by default)
-        with st.expander("XML Content", expanded=False):
-            st.text_area("Generated XML", pretty_xml, height=400)
-
-            # Show validation errors if any
-            if not is_valid and validation_message:
-                st.error("Validation Errors:")
-                st.code(validation_message)
-# (after your existing tabs, add “Help”)
-
-
-with tabs[-2]:
-
-    # Load help content from docs/help.md instead of hardcoding
-    _help_md_path = _Path(__file__).resolve().parents[1] / 'docs' / 'help.md'
-    try:
-        with open(_help_md_path, 'r', encoding='utf-8') as _hf:
-            st.markdown(_hf.read())
-            st.markdown('---')
-    except Exception as _e:
-        st.warning(f"Could not load help markdown from `{_help_md_path}`. Showing built-in help.\n{_e}")
-
-    st.markdown("#### Application Overview  \n"
-                "The DRMD Generator is a Streamlit-based tool for creating **Digital Reference Material Documents** "
-                "that conform to the DRMD XML schema. It walks you through each section of a Reference Material "
-                "Certificate—metadata, materials, measurement properties, statements, signatures, and export.")
-
-    st.markdown("#### Main Sections  \n"
-                "- **Administrative Data**: Document title, persistent identifier, document identifiers, validity, "
-                "producer and responsible-person details.  \n"
-                "- **Materials** (formerly “Items”): Define one or more materials, their class, sample size, quantities "
-                "and material identifiers.  \n"
-                "- **Properties**: Specify measurement-property sets, certified values, uncertainties, and units.  \n"
-                "- **Statements**: Capture official statements (intended use, traceability, safety, etc.) and add any custom notes.  \n"
-                "- **Comments & Documents**: Attach external files or free-form remarks.  \n"
-                "- **Digital Signature**: Apply XML Signature, e-seal, and timestamp options.  \n"
-                "- **Validate & Export**: Run schema validation (drmd.xsd) and download your finished XML.  \n"
-                "- **Help**: You’re here — background, schema mapping, dependencies, and version notes.")
-
-    st.markdown("#### Schema Mapping  \n"
-                "All fields map 1:1 to elements in **drmd.xsd** (version in `/drmd.xsd`). "
-                "Key top-level XML elements are:  \n"
-                "- `<digitalReferenceMaterialDocument>` (root)  \n"
-                "- `<administrativeData>`: contains `<titleOfTheDocument>`, `<persistentIdentifier>`, `<documentIdentifiers>`, `<validity>`, `<referenceMaterialProducer>`, `<respPersons>`  \n"
-                "- `<materials>` _(the former `<items>` element)_ with child `<material>` entries: `<name>`, `<description>`, `<materialClass>`, `<minimumSampleSize>`, `<itemQuantities>`, `<materialIdentifiers>`, `<isCertified>`  \n"
-                "- `<measurementResults>`: holds `<materialProperty>` sets, `<result>` elements, and `<quantities>` tables.  \n"
-                "- `<statements>`: wraps official and custom statements.  \n"
-                "- `<ds:Signature>`: optional XML Digital Signature nodes.")
-
-    st.markdown("#### How to Use  \n"
-                "1. **Load** an existing DRMD XML (optional) — fields populate automatically.  \n"
-                "2. Work through each tab, filling in all required fields. Hover over ⓘ icons for inline help.  \n"
-                "3. **Generate** the Persistent Identifier (UUID) or supply your own.  \n"
-                "4. In **Validate & Export**, click “Validate” to catch schema errors, then “Download” to save your XML.")
-
-    st.markdown("#### Dependencies  \n"
-                "- Python 3.8+  \n"
-                "- `streamlit`  \n"
-                "- `pandas`  \n"
-                "- `rdflib`  \n"
-                "- `xmlschema`  \n"
-                "- `lxml`")
-
-    st.markdown("#### External Standards  \n"
-                "- Based on the Digital Calibration Certificate (DCC) schema.  \n"
-                "- Conforms to **ISO 33401** for reference material certificates.")
-
-
-    st.markdown("#### Further Documentation  \n"
-                "- Full DRMD schema and docs: [link-to-drmd-documentation]  \n"
-                "- Original DCC schema: [link-to-dcc-schema]")
+TAB_CONTEXT = {
+    "ALLOWED_TITLES": ALLOWED_TITLES,
+    "new_identifier": new_identifier,
+    "new_responsible_person": new_responsible_person,
+    "new_producer": new_producer,
+    "is_read_only_mode": is_read_only_mode,
+    "convert_to_dsi": convert_to_dsi,
+    "create_empty_result": create_empty_result,
+    "export_identifier_list": export_identifier_list,
+    "export_material_properties": export_materialProperties,
+    "export_statements": export_statements,
+    "export_comment": comments_documents.export_comment,
+    "export_document": comments_documents.export_document,
+    "xmlschema": xmlschema,
+    "etree": etree,
+    "DEFAULT_XSD_PATH": DEFAULT_XSD_PATH,
+    "DEFAULT_XSL_PATH": DEFAULT_XSL_PATH,
+    "DS_NS": DS_NS,
+    "load_qudt": load_qudt,
+    "qudt_quantities": qudt_quantities,
+    "update_paths": update_paths,
+    "refresh_qudt": refresh_qudt,
+}
 
 render_ui_settings_panel()
 
-# -----------------------------------------------------------------------------
-# --- Tab: Settings (path overrides + diagnostics) ---
-# -----------------------------------------------------------------------------
-with tabs[-1]:
-    st.markdown("### Settings")
-    # Initialize settings values
-    if 'settings_xsd_path' not in st.session_state:
-        st.session_state.settings_xsd_path = DEFAULT_XSD_PATH
-    if 'settings_xsl_path' not in st.session_state:
-        st.session_state.settings_xsl_path = DEFAULT_XSL_PATH
-    if 'settings_qudt_path' not in st.session_state:
-        st.session_state.settings_qudt_path = _os.environ.get('QUDT_TTL_PATH', '')
+tabs = st.tabs(TAB_LABELS)
 
-    colA, _ = st.columns([2, 1])
-    with colA:
-        xsd_in = st.text_input('XSD Path', st.session_state.settings_xsd_path)
-        xsl_in = st.text_input('XSL Path', st.session_state.settings_xsl_path)
-        qudt_in = st.text_input('QUDT TTL Path', st.session_state.settings_qudt_path)
-        if st.button('Apply Paths', key='apply_paths_btn'):
-            # Update environment and module defaults
-            _os.environ['DRMD_XSD_PATH'] = xsd_in
-            _os.environ['DRMD_XSL_PATH'] = xsl_in
-            if qudt_in:
-                _os.environ['QUDT_TTL_PATH'] = qudt_in
-            globals()['DEFAULT_XSD_PATH'] = xsd_in
-            globals()['DEFAULT_XSL_PATH'] = xsl_in
-            # Refresh QUDT cache
-            try:
-                load_qudt.clear()
-                globals()['qudt_quantities'] = load_qudt()
-            except Exception:
-                pass
-            st.success('Paths updated')
-
-    # Diagnostics (on-demand)
-    st.markdown('---')
-    st.markdown('### Diagnostics')
-    if st.button('Run Diagnostics', key='run_diagnostics'):
-        from lxml import etree as _etree
-        import xmlschema as _xmlschema
-        from pathlib import Path as _P
-
-        st.write(f"XSD: `{DEFAULT_XSD_PATH}`")
-        st.write(f"XSL: `{DEFAULT_XSL_PATH}`")
-        st.write(f"QUDT TTL: `{_os.environ.get('QUDT_TTL_PATH','')}`")
-
-        # Compile schema
-        xsd_ok = False
-        xsd_err = None
-        try:
-            _schema_doc = _etree.parse(DEFAULT_XSD_PATH)
-            _schema = _etree.XMLSchema(_schema_doc)
-            xsd_ok = True
-        except Exception as e:
-            xsd_err = str(e)
-        st.write(f"XSD compile: {'✅' if xsd_ok else '❌'}")
-        if xsd_err:
-            st.code(xsd_err)
-
-        # Compile XSL
-        xsl_ok = False
-        xsl_err = None
-        try:
-            _xslt = _etree.XSLT(_etree.parse(DEFAULT_XSL_PATH))
-            xsl_ok = True
-        except Exception as e:
-            xsl_err = str(e)
-        st.write(f"XSLT compile: {'✅' if xsl_ok else '❌'}")
-        if xsl_err:
-            st.code(xsl_err)
-
-        # Validate examples from the detected version folder
-        try:
-            xsd_dir = _P(DEFAULT_XSD_PATH).resolve().parent
-            version_dir = xsd_dir.parent
-            xml_dir = version_dir / 'xml'
-            examples = sorted([str(p) for p in xml_dir.glob('*.xml')])
-        except Exception:
-            examples = []
-        if examples:
-            st.write("Example XML validation:")
-        if xsd_ok:
-            try:
-                _xs = _xmlschema.XMLSchema(DEFAULT_XSD_PATH)
-            except Exception:
-                _xs = None
-            for ex in examples:
-                try:
-                    _schema.assertValid(_etree.parse(ex))
-                    st.write(f"- ✅ Valid: `{ex}`")
-                except Exception as ve:
-                    st.write(f"- ❌ Invalid: `{ex}`")
-                    st.code(str(ve))
-                    if _xs is not None:
-                        for err in _xs.iter_errors(ex):
-                            st.code(str(err))
-        else:
-            for ex in examples:
-                st.write(f"- ⚠️ Skipped (schema failed): `{ex}`")
-    else:
-        st.info("Click 'Run Diagnostics' to compile schema/XSL and validate bundled example XML files.")
+for tab, renderer in zip(tabs, TAB_RENDERERS):
+    renderer(tab, TAB_CONTEXT)
